@@ -854,9 +854,10 @@ object PhoneSwingDetector {
             dao.insertEvent(sessionEndEvent)
         }
 
-        // Set processed flag
+        // Set processed flag and clear pending raw sync state
         val prefs = context.getSharedPreferences("pitch_analytix_prefs", Context.MODE_PRIVATE)
         prefs.edit().putBoolean("processed_innings_$inningsId", true).apply()
+        DataSyncListenerService.clearAwaitingRawSync(context, inningsId)
 
         Log.d(TAG, "Processed $shotCount shots. Max Speed: $maxSpeed km/h. Syncing metadata...")
         true

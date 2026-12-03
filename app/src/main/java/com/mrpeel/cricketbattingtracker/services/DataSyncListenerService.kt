@@ -21,17 +21,88 @@ import com.mrpeel.cricketbattingtracker.data.HeartRateEvent
 import com.mrpeel.cricketbattingtracker.data.InningsEvent
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
 import java.util.Locale
 
 class DataSyncListenerService : WearableListenerService() {
+    companion object {
+        private const val PREFS_NAME = "pitch_analytix_prefs"
+        private const val AWAITING_RAW_SYNC_PREFIX = "awaiting_raw_sync_"
+
+        private val _awaitingRawSyncInnings = MutableStateFlow<Set<Long>>(emptySet())
+        /** Innings whose watch metadata timeline arrived with 0 shots and are awaiting raw ZIP batch processing. */
+        val awaitingRawSyncInnings: StateFlow<Set<Long>> = _awaitingRawSyncInnings.asStateFlow()
+
+        private val _isReceivingRawZip = MutableStateFlow(false)
+        /** True while a /raw_session_data ZIP channel transfer or unzip is actively in progress. */
+        val isReceivingRawZip: StateFlow<Boolean> = _isReceivingRawZip.asStateFlow()
+
+        fun loadAwaitingRawSyncFromPrefs(context: Context) {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val pending = prefs.all.entries
+                .filter { (k, v) -> k.startsWith(AWAITING_RAW_SYNC_PREFIX) && v == true }
+                .mapNotNull { (k, _) -> k.removePrefix(AWAITING_RAW_SYNC_PREFIX).toLongOrNull() }
+                .toSet()
+            _awaitingRawSyncInnings.value = pending
+        }
+
+        fun markAwaitingRawSync(context: Context, inningsId: Long) {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            prefs.edit().putBoolean("$AWAITING_RAW_SYNC_PREFIX$inningsId", true).apply()
+            _awaitingRawSyncInnings.update { it + inningsId }
+        }
+
+        fun clearAwaitingRawSync(context: Context, inningsId: Long) {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            if (prefs.contains("$AWAITING_RAW_SYNC_PREFIX$inningsId")) {
+                prefs.edit().remove("$AWAITING_RAW_SYNC_PREFIX$inningsId").apply()
+            }
+            _awaitingRawSyncInnings.update { it - inningsId }
+        }
+
+        fun isAwaitingRawSync(context: Context, inningsId: Long): Boolean {
+            if (inningsId in _awaitingRawSyncInnings.value) return true
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            return prefs.getBoolean("$AWAITING_RAW_SYNC_PREFIX$inningsId", false)
+        }
+
+        /**
+         * Determines whether the Session Details screen should show the syncing/processing
+         * loading state instead of the completed dashboard.
+         *
+         * Key distinction:
+         * - When the watch sends its lightweight /cricket_timeline immediately on Stop, it writes
+         *   both "Session Started" and "Session Ended" with 0 shots while the raw ZIP is still
+         *   transferring over Bluetooth (`isAwaitingRawSync == true`). That MUST show the spinner.
+         * - Once batch processing actually completes (even with 0 physical shots, e.g. pad
+         *   adjustment), `isAwaitingRawSync` is cleared and `isFlaggedInPrefs` is set, so it
+         *   never gets stuck loading.
+         */
+        fun computeIsProcessing(
+            hasShots: Boolean,
+            hasEnded: Boolean,
+            isAwaitingRawSync: Boolean,
+            isBackgroundProcessing: Boolean,
+            processedByRecovery: Boolean,
+            isFlaggedInPrefs: Boolean
+        ): Boolean {
+            val isProcessed = hasShots || (hasEnded && !isAwaitingRawSync) || processedByRecovery || isFlaggedInPrefs
+            return isBackgroundProcessing || !isProcessed
+        }
+    }
+
     private val TAG = "DataSyncListener"
 
     override fun onCreate() {
         super.onCreate()
         BatSessionManager.initialize(this)
+        loadAwaitingRawSyncFromPrefs(applicationContext)
         Log.d(TAG, "DataSyncListenerService onCreate: checking for unprocessed incoming sessions...")
         val sessionsDir = java.io.File(getExternalFilesDir(null), "watch_sessions_incoming")
         val tempZipFile = java.io.File(sessionsDir, "temp_session_raw.zip")
@@ -311,6 +382,17 @@ class DataSyncListenerService : WearableListenerService() {
             val newInningsId = systemStartTs?.let { dao.findInningsIdNearTime(it) }
                 ?: ((dao.getLatestInningsId() ?: 0) + 1)
 
+            // Guard against a late lightweight /cricket_timeline (0 shots) overwriting an innings
+            // that has already been batch-processed from the raw ZIP.
+            val incomingHasShots = eventsList.any { it.startsWith("Shot:") }
+            val existingTimeline = dao.getTimelineForInningsListSync(newInningsId)
+            val existingHasShots = existingTimeline.any { it.batSpeed != null }
+            if (!incomingHasShots && existingHasShots) {
+                Log.w(TAG, "Skipping 0-shot timeline overwrite for innings $newInningsId — already processed with shots")
+                clearAwaitingRawSync(applicationContext, newInningsId)
+                return@launch
+            }
+
             // Clear any pre-existing timeline/heart rate entries for this innings to prevent duplicate insertions
             dao.deleteTimelineForInningsSync(newInningsId)
             dao.deleteHeartRatesForInningsSync(newInningsId)
@@ -549,13 +631,20 @@ class DataSyncListenerService : WearableListenerService() {
                 }
             } catch (e: Exception) {}
 
-            Log.d(TAG, "Watch timeline sync completed for innings $newInningsId. Awaiting raw ZIP data...")
+            if (shotCount == 0) {
+                markAwaitingRawSync(applicationContext, newInningsId)
+            } else {
+                clearAwaitingRawSync(applicationContext, newInningsId)
+            }
+
+            Log.d(TAG, "Watch timeline sync completed for innings $newInningsId (shots=$shotCount). Awaiting raw ZIP data...")
         }
     }
 
     override fun onChannelOpened(channel: com.google.android.gms.wearable.ChannelClient.Channel) {
         Log.d(TAG, "onChannelOpened: path=${channel.path}")
         if (channel.path == "/raw_session_data") {
+            _isReceivingRawZip.value = true
             val sessionsDir = java.io.File(getExternalFilesDir(null), "watch_sessions_incoming")
             sessionsDir.mkdirs()
             val partFile = java.io.File(sessionsDir, "temp_session_receiving.part")
@@ -569,6 +658,7 @@ class DataSyncListenerService : WearableListenerService() {
                     Log.d(TAG, "Successfully started receiving raw session ZIP file")
                 }
                 .addOnFailureListener { e ->
+                    _isReceivingRawZip.value = false
                     Log.e(TAG, "Failed to initiate receiveFile: ${e.message}")
                 }
         }
@@ -592,9 +682,11 @@ class DataSyncListenerService : WearableListenerService() {
                         }
                     }
                 } else {
+                    _isReceivingRawZip.value = false
                     Log.e(TAG, "Failed to rename temp_session_receiving.part to temp_session_raw.zip")
                 }
             } else {
+                _isReceivingRawZip.value = false
                 Log.w(TAG, "Channel closed abnormally (reason=$closeReason). Cleaning up partial file...")
                 if (partFile.exists()) {
                     partFile.delete()
@@ -604,6 +696,7 @@ class DataSyncListenerService : WearableListenerService() {
     }
 
     private suspend fun unzipAndProcessIncomingSession(zipFile: java.io.File) {
+        _isReceivingRawZip.value = true
         val powerManager = applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
         val wakeLock = powerManager?.newWakeLock(
             PowerManager.PARTIAL_WAKE_LOCK,
@@ -816,6 +909,7 @@ class DataSyncListenerService : WearableListenerService() {
         launchIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
         applicationContext.startActivity(launchIntent)
         } finally {
+            _isReceivingRawZip.value = false
             wakeLock?.let {
                 if (it.isHeld) {
                     it.release()

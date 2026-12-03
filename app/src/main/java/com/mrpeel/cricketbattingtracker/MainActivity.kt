@@ -345,6 +345,7 @@ class MainActivity : ComponentActivity() {
         checkHealthConnectPermissions()
         com.mrpeel.cricketbattingtracker.services.AudioRecordManager.refreshRecordings(this)
         com.mrpeel.cricketbattingtracker.services.BatSessionManager.initialize(this)
+        com.mrpeel.cricketbattingtracker.services.DataSyncListenerService.loadAwaitingRawSyncFromPrefs(this)
         
         // Explicitly start DataSyncListenerService to self-heal any stuck incoming sessions
         try {
@@ -364,6 +365,9 @@ class MainActivity : ComponentActivity() {
             val elapsedSeconds by com.mrpeel.cricketbattingtracker.services.AudioRecordManager.elapsedSeconds.collectAsState()
             val maxAmplitude by com.mrpeel.cricketbattingtracker.services.AudioRecordManager.maxAmplitude.collectAsState()
             val recordingsList by com.mrpeel.cricketbattingtracker.services.AudioRecordManager.recordingsList.collectAsState()
+            val processingInnings by com.mrpeel.cricketbattingtracker.services.PhoneSwingDetector.processingInnings.collectAsState()
+            val awaitingRawSyncInnings by com.mrpeel.cricketbattingtracker.services.DataSyncListenerService.awaitingRawSyncInnings.collectAsState()
+            val isReceivingRawZip by com.mrpeel.cricketbattingtracker.services.DataSyncListenerService.isReceivingRawZip.collectAsState()
             val context = LocalContext.current
 
             // Tab navigation state: 0=Dashboard, 1=Insights, 2=Record, 3=History
@@ -436,19 +440,40 @@ class MainActivity : ComponentActivity() {
 
                         var processedByRecovery by remember(selectedSessionId) { mutableStateOf(false) }
 
-                        // Innings currently being batch-processed (background sync or a retry).
-                        // While in flight we must NOT launch another run — concurrent runs duplicated shots.
-                        val processingInnings by com.mrpeel.cricketbattingtracker.services.PhoneSwingDetector.processingInnings.collectAsState()
-                        val isBackgroundProcessing = selectedSessionId != null && selectedSessionId in processingInnings
+                        // Innings currently being batch-processed (background sync or a retry),
+                        // or awaiting the raw watch ZIP after lightweight timeline sync.
+                        val currentSessionId = selectedSessionId
+                        val isBackgroundProcessing = currentSessionId != null && currentSessionId in processingInnings
+                        val isAwaitingRawSync = currentSessionId != null && (
+                            currentSessionId in awaitingRawSyncInnings ||
+                                com.mrpeel.cricketbattingtracker.services.DataSyncListenerService.isAwaitingRawSync(context, currentSessionId)
+                        )
                         // Auto-recovery runs at most once per opened session (survives branch recomposition).
                         var autoRecoveryAttempted by remember(selectedSessionId) { mutableStateOf(false) }
 
-                        val isProcessing = remember(timeline, selectedSession, processedByRecovery, isBackgroundProcessing) {
+                        val sessionEndTimestamp = remember(timeline) {
+                            timeline.maxOfOrNull { it.timestamp } ?: 0L
+                        }
+
+                        val isProcessing = remember(
+                            timeline,
+                            selectedSession,
+                            processedByRecovery,
+                            isBackgroundProcessing,
+                            isAwaitingRawSync
+                        ) {
                             val hasShots = timeline.any { it.description.contains("Shot:") || it.batSpeed != null }
                             val hasEnded = timeline.any { it.description == "Session Ended" }
-                            val isProcessed = hasShots || hasEnded || processedByRecovery || context.getSharedPreferences("pitch_analytix_prefs", Context.MODE_PRIVATE)
+                            val isFlaggedInPrefs = context.getSharedPreferences("pitch_analytix_prefs", Context.MODE_PRIVATE)
                                 .getBoolean("processed_innings_$selectedSessionId", false)
-                            isBackgroundProcessing || !isProcessed
+                            com.mrpeel.cricketbattingtracker.services.DataSyncListenerService.computeIsProcessing(
+                                hasShots = hasShots,
+                                hasEnded = hasEnded,
+                                isAwaitingRawSync = isAwaitingRawSync,
+                                isBackgroundProcessing = isBackgroundProcessing,
+                                processedByRecovery = processedByRecovery,
+                                isFlaggedInPrefs = isFlaggedInPrefs
+                            )
                         }
 
                         Column(modifier = Modifier.fillMaxSize()) {
@@ -467,11 +492,18 @@ class MainActivity : ComponentActivity() {
                                     var autoRecoveryFailed by remember(selectedSessionId) { mutableStateOf(false) }
                                     var recoveryTimeoutElapsed by remember(selectedSessionId) { mutableStateOf(false) }
 
-                                    // Auto-recover only if nothing is already processing this innings, and only once.
-                                    // If background sync is running, wait for it (the key change re-evaluates when it finishes).
-                                    LaunchedEffect(selectedSessionId, isBackgroundProcessing) {
+                                    // Clear any prior failure banner if the watch ZIP arrives or processing starts
+                                    LaunchedEffect(isBackgroundProcessing, isReceivingRawZip) {
+                                        if (isBackgroundProcessing || isReceivingRawZip) {
+                                            autoRecoveryFailed = false
+                                        }
+                                    }
+
+                                    // Auto-recover only if nothing is already transferring/processing this innings, and only once.
+                                    // If background sync or ZIP transfer is running, wait for it.
+                                    LaunchedEffect(selectedSessionId, isBackgroundProcessing, isReceivingRawZip) {
                                         val id = selectedSessionId ?: return@LaunchedEffect
-                                        if (isBackgroundProcessing || autoRecoveryAttempted) return@LaunchedEffect
+                                        if (isBackgroundProcessing || isReceivingRawZip || autoRecoveryAttempted) return@LaunchedEffect
                                         autoRecoveryAttempted = true
                                         isAutoRecovering = true
                                         autoStatusMsg = "Checking phone storage for raw session data..."
@@ -480,8 +512,15 @@ class MainActivity : ComponentActivity() {
                                             if (success) {
                                                 processedByRecovery = true
                                             } else {
-                                                autoRecoveryFailed = true
-                                                autoStatusMsg = msg
+                                                val recentlyEnded = sessionEndTimestamp > 0L &&
+                                                    (System.currentTimeMillis() - sessionEndTimestamp) < 3 * 60_000L
+                                                if (isAwaitingRawSync && recentlyEnded) {
+                                                    // Watch is likely still zipping/transferring over Bluetooth — don't alarm the user immediately.
+                                                    autoStatusMsg = "Waiting for watch to finish sending raw sensor logs..."
+                                                } else {
+                                                    autoRecoveryFailed = true
+                                                    autoStatusMsg = msg
+                                                }
                                             }
                                         }
                                     }
@@ -506,6 +545,8 @@ class MainActivity : ComponentActivity() {
                                             Text(
                                                 text = when {
                                                     isBackgroundProcessing || isAutoRecovering -> "Processing raw sensor data..."
+                                                    isReceivingRawZip -> "Receiving raw sensor data from watch..."
+                                                    isAwaitingRawSync -> "Waiting for watch to send sensor logs..."
                                                     else -> "Retrieving and processing raw sensor data from watch..."
                                                 },
                                                 color = Color.White.copy(alpha = 0.8f),
@@ -513,7 +554,8 @@ class MainActivity : ComponentActivity() {
                                                 textAlign = androidx.compose.ui.text.style.TextAlign.Center
                                             )
                                             val progressDetail = when {
-                                                isBackgroundProcessing && !isAutoRecovering -> "Session is being processed in the background. This can take a few minutes."
+                                                isBackgroundProcessing && !isAutoRecovering -> "Running shot detection on watch & Polar telemetry. This can take a minute."
+                                                isReceivingRawZip -> "Transferring raw sensor ZIP over Bluetooth. Please keep your watch close."
                                                 else -> autoStatusMsg
                                             }
                                             Text(
@@ -528,7 +570,7 @@ class MainActivity : ComponentActivity() {
                                             val isOldSession = sessionStartTimestamp > 0L && (System.currentTimeMillis() - sessionStartTimestamp > 5 * 60_000L)
                                             // Only offer recovery actions when nothing is in flight AND either the
                                             // auto-recovery genuinely failed or we've waited past the timeout.
-                                            val showRecoveryCard = !isBackgroundProcessing && !isAutoRecovering &&
+                                            val showRecoveryCard = !isBackgroundProcessing && !isReceivingRawZip && !isAutoRecovering &&
                                                 (autoRecoveryFailed || recoveryTimeoutElapsed)
                                             if (showRecoveryCard) {
                                                 Spacer(modifier = Modifier.height(24.dp))
@@ -903,7 +945,11 @@ class MainActivity : ComponentActivity() {
                                         },
                                         context = context
                                     )
-                                    3 -> HistoryScreen(allSessions) { session ->
+                                    3 -> HistoryScreen(
+                                        allSessions = allSessions,
+                                        processingInnings = processingInnings,
+                                        awaitingRawSyncInnings = awaitingRawSyncInnings
+                                    ) { session ->
                                         viewModel.selectInnings(session.inningsId)
                                     }
                                 }
@@ -2047,7 +2093,12 @@ fun VideoRecordScreen(
 
 // ── History Tab ────────────────────────────────────────────────────────────────
 @Composable
-fun HistoryScreen(allSessions: List<SessionHistoryItem>, onSessionClick: (SessionHistoryItem) -> Unit) {
+fun HistoryScreen(
+    allSessions: List<SessionHistoryItem>,
+    processingInnings: Set<Long> = emptySet(),
+    awaitingRawSyncInnings: Set<Long> = emptySet(),
+    onSessionClick: (SessionHistoryItem) -> Unit
+) {
     if (allSessions.isEmpty()) {
         Box(
             modifier = Modifier.fillMaxSize(),
@@ -2075,14 +2126,25 @@ fun HistoryScreen(allSessions: List<SessionHistoryItem>, onSessionClick: (Sessio
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             items(allSessions) { session ->
-                SessionHistoryCard(session) { onSessionClick(session) }
+                val isProcessingNow = session.inningsId in processingInnings
+                val isAwaitingSync = session.totalShots == 0 && session.inningsId in awaitingRawSyncInnings
+                SessionHistoryCard(
+                    session = session,
+                    isProcessing = isProcessingNow,
+                    isAwaitingSync = isAwaitingSync
+                ) { onSessionClick(session) }
             }
         }
     }
 }
 
 @Composable
-fun SessionHistoryCard(session: SessionHistoryItem, onClick: () -> Unit) {
+fun SessionHistoryCard(
+    session: SessionHistoryItem,
+    isProcessing: Boolean = false,
+    isAwaitingSync: Boolean = false,
+    onClick: () -> Unit
+) {
     val durationMs = session.endTimeMillis - session.startTimeMillis
     val totalSecs = durationMs / 1000
     val mins = totalSecs / 60
@@ -2102,12 +2164,36 @@ fun SessionHistoryCard(session: SessionHistoryItem, onClick: () -> Unit) {
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    startFormatted,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Black,
-                    color = Color.White
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        startFormatted,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Black,
+                        color = Color.White
+                    )
+                    if (isProcessing || isAwaitingSync) {
+                        val badgeColor = if (isProcessing) Color(0xFF58FF63) else Color(0xFFFFA726)
+                        val badgeText = if (isProcessing) "PROCESSING..." else "SYNCING..."
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(badgeColor.copy(alpha = 0.15f))
+                                .border(1.dp, badgeColor.copy(alpha = 0.5f), RoundedCornerShape(6.dp))
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = badgeText,
+                                fontSize = 8.sp,
+                                fontWeight = FontWeight.Black,
+                                color = badgeColor,
+                                letterSpacing = 0.5.sp
+                            )
+                        }
+                    }
+                }
                 Text(
                     session.locationText,
                     fontSize = 11.sp,
@@ -3246,9 +3332,11 @@ fun UnifiedConsoleCard(
                                          pairedDevice == null -> {
                                              Triple(R.drawable.ic_sensor_off, Color(0xFFFF5252), "Not Configured")
                                          }
-                                         polarState == com.mrpeel.cricketbattingtracker.services.PolarConnectionState.STREAMING || 
+                                         polarState == com.mrpeel.cricketbattingtracker.services.PolarConnectionState.STREAMING -> {
+                                             Triple(R.drawable.ic_sensor_connected, Color(0xFF58FF63), "Streaming")
+                                         }
                                          polarState == com.mrpeel.cricketbattingtracker.services.PolarConnectionState.CONNECTED -> {
-                                             Triple(R.drawable.ic_sensor_connected, Color(0xFF58FF63), "Connected")
+                                             Triple(R.drawable.ic_sensor_connected, Color(0xFFFFA726), "Connected (Not Streaming)")
                                          }
                                          else -> {
                                              Triple(R.drawable.ic_sensor_disconnected, Color(0xFFFFA726), "Not Connected")
@@ -3261,10 +3349,20 @@ fun UnifiedConsoleCard(
                                          modifier = Modifier.size(16.dp)
                                     )
                                 }
+                                val (polarSubtitle, polarSubtitleColor) = when {
+                                    pairedDevice == null -> "Pair second sensor (Polar Sense)" to Color.Gray
+                                    polarState == com.mrpeel.cricketbattingtracker.services.PolarConnectionState.STREAMING ->
+                                        "Polar ID: $pairedDevice • Streaming" to Color(0xFF58FF63)
+                                    polarState == com.mrpeel.cricketbattingtracker.services.PolarConnectionState.CONNECTED ->
+                                        "Polar ID: $pairedDevice • Connected (awaiting stream)" to Color(0xFFFFA726)
+                                    polarState == com.mrpeel.cricketbattingtracker.services.PolarConnectionState.CONNECTING ->
+                                        "Polar ID: $pairedDevice • Connecting..." to Color(0xFFFFA726)
+                                    else -> "Polar Sense ID: $pairedDevice" to Color.Gray
+                                }
                                 Text(
-                                    text = pairedDevice?.let { "Polar Sense ID: $it" } ?: "Pair second sensor (Polar Sense)",
+                                    text = polarSubtitle,
                                     fontSize = 10.sp,
-                                    color = Color.Gray
+                                    color = polarSubtitleColor
                                 )
                             }
                         }
@@ -3625,13 +3723,23 @@ fun UnifiedConsoleCard(
                         }
                     }
 
-                    // Polar Sense status (only if streaming)
-                    if (polarEnabled && polarState == com.mrpeel.cricketbattingtracker.services.PolarConnectionState.STREAMING) {
+                    // Polar Sense status (always visible when enabled so non-streaming issues are immediately obvious)
+                    if (polarEnabled && pairedDevice != null) {
                         val isBat = mountMode == com.mrpeel.cricketbattingtracker.services.PolarMountMode.BAT_HANDLE
+                        val isStreaming = polarState == com.mrpeel.cricketbattingtracker.services.PolarConnectionState.STREAMING
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .background(Color.White.copy(alpha = 0.03f), shape = RoundedCornerShape(12.dp))
+                                .background(
+                                    if (isStreaming) Color.White.copy(alpha = 0.03f)
+                                    else Color(0xFFFFA726).copy(alpha = 0.08f),
+                                    shape = RoundedCornerShape(12.dp)
+                                )
+                                .border(
+                                    width = 1.dp,
+                                    color = if (isStreaming) Color.Transparent else Color(0xFFFFA726).copy(alpha = 0.35f),
+                                    shape = RoundedCornerShape(12.dp)
+                                )
                                 .padding(horizontal = 16.dp, vertical = 10.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
@@ -3653,8 +3761,18 @@ fun UnifiedConsoleCard(
                                 }
                             }
                             Column(horizontalAlignment = Alignment.End) {
-                                Text("Live Stream (52Hz)", fontSize = 9.sp, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
-                                Text("Samples: $polarSampleCount  •  Taps: $polarTaps", fontSize = 10.sp, color = Color.Gray)
+                                if (isStreaming) {
+                                    Text("Live Stream", fontSize = 9.sp, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+                                    Text("Samples: $polarSampleCount  •  Taps: $polarTaps", fontSize = 10.sp, color = Color.Gray)
+                                } else {
+                                    val statusLabel = when (polarState) {
+                                        com.mrpeel.cricketbattingtracker.services.PolarConnectionState.CONNECTED -> "Connected (Not Streaming)"
+                                        com.mrpeel.cricketbattingtracker.services.PolarConnectionState.CONNECTING -> "Connecting..."
+                                        else -> "Not Streaming"
+                                    }
+                                    Text(statusLabel, fontSize = 9.sp, color = Color(0xFFFFA726), fontWeight = FontWeight.Bold)
+                                    Text("Waiting for sensor stream...", fontSize = 10.sp, color = Color.Gray)
+                                }
                             }
                         }
                     }
@@ -3854,9 +3972,23 @@ fun PolarPairingScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text("Paired ID: $pairedDevice", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Color.White)
-                            Text("State: $connectionState", fontSize = 10.sp, color = Color.Gray)
+                            val stateColor = when (connectionState) {
+                                com.mrpeel.cricketbattingtracker.services.PolarConnectionState.STREAMING -> Color(0xFF58FF63)
+                                com.mrpeel.cricketbattingtracker.services.PolarConnectionState.CONNECTED,
+                                com.mrpeel.cricketbattingtracker.services.PolarConnectionState.CONNECTING -> Color(0xFFFFA726)
+                                else -> Color.Gray
+                            }
+                            Text("State: $connectionState", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = stateColor)
+                            if (connectionState == com.mrpeel.cricketbattingtracker.services.PolarConnectionState.CONNECTED) {
+                                Text(
+                                    "Awaiting stream — accept any Android Pair prompt and force-stop Polar Flow if stuck.",
+                                    fontSize = 9.sp,
+                                    color = Color(0xFFFFA726),
+                                    lineHeight = 12.sp
+                                )
+                            }
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(

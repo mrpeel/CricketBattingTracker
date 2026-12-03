@@ -232,12 +232,20 @@ class OnnxAssetsIntegrityAndInferenceTest {
         fun computeIsProcessing(
             timeline: List<MockInningsEvent>,
             processedByRecovery: Boolean,
-            isFlaggedInPrefs: Boolean
+            isFlaggedInPrefs: Boolean,
+            isAwaitingRawSync: Boolean = false,
+            isBackgroundProcessing: Boolean = false
         ): Boolean {
             val hasShots = timeline.any { it.description.contains("Shot:") || it.batSpeed != null }
             val hasEnded = timeline.any { it.description == "Session Ended" }
-            val isProcessed = hasShots || hasEnded || processedByRecovery || isFlaggedInPrefs
-            return !isProcessed
+            return com.mrpeel.cricketbattingtracker.services.DataSyncListenerService.computeIsProcessing(
+                hasShots = hasShots,
+                hasEnded = hasEnded,
+                isAwaitingRawSync = isAwaitingRawSync,
+                isBackgroundProcessing = isBackgroundProcessing,
+                processedByRecovery = processedByRecovery,
+                isFlaggedInPrefs = isFlaggedInPrefs
+            )
         }
 
         // Case 1: Brand new session with 0 events -> isProcessing = true
@@ -260,13 +268,30 @@ class OnnxAssetsIntegrityAndInferenceTest {
             MockInningsEvent("Session Started"),
             MockInningsEvent("Session Ended")
         )
-        assertFalse("Session with 'Session Ended' must never be stuck in loading state",
-            computeIsProcessing(zeroShotsCompleted, processedByRecovery = false, isFlaggedInPrefs = false))
+        assertFalse("Session with 'Session Ended' and not awaiting raw sync must never be stuck in loading state",
+            computeIsProcessing(zeroShotsCompleted, processedByRecovery = false, isFlaggedInPrefs = false, isAwaitingRawSync = false))
 
         // Case 5: SharedPreferences flag set -> isProcessing = false
         assertTrue(!computeIsProcessing(startedOnly, processedByRecovery = false, isFlaggedInPrefs = true))
 
         // Case 6: Recovery button clicked -> isProcessing = false
         assertTrue(!computeIsProcessing(startedOnly, processedByRecovery = true, isFlaggedInPrefs = false))
+
+        // Case 7 (Regression): Lightweight watch /cricket_timeline arrived with "Session Started" + "Session Ended"
+        // and 0 shots while raw ZIP is still transferring from watch -> MUST show spinner (NOT blank 0-shot screen)
+        assertTrue(
+            "Session awaiting raw watch ZIP must show loading spinner even when 'Session Ended' is present",
+            computeIsProcessing(zeroShotsCompleted, processedByRecovery = false, isFlaggedInPrefs = false, isAwaitingRawSync = true)
+        )
+
+        // Case 8: Once batch processing finishes (even with 0 shots), awaiting flag clears and processed flag is set -> done
+        assertFalse(
+            computeIsProcessing(zeroShotsCompleted, processedByRecovery = false, isFlaggedInPrefs = true, isAwaitingRawSync = false)
+        )
+
+        // Case 9: Background processing active -> always true even if prior shots exist
+        assertTrue(
+            computeIsProcessing(shotsDetected, processedByRecovery = false, isFlaggedInPrefs = true, isBackgroundProcessing = true)
+        )
     }
 }

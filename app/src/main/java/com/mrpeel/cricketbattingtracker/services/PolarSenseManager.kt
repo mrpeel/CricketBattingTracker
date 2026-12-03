@@ -61,6 +61,7 @@ object PolarSenseManager {
     private var magDisposable: Disposable? = null
     private var scanDisposable: Disposable? = null
     private var sdkModeEnabled = false
+    private var onlineStreamingReady = false
     private var isRestartingStreams = false
 
     // --- State flows ---
@@ -131,12 +132,14 @@ object PolarSenseManager {
             override fun deviceDisconnected(polarDeviceInfo: PolarDeviceInfo) {
                 Log.d(TAG, "Disconnected from ${polarDeviceInfo.deviceId}")
                 sdkModeEnabled = false
+                onlineStreamingReady = false
                 _connectionState.value = PolarConnectionState.DISCONNECTED
             }
 
             override fun bleSdkFeatureReady(identifier: String, feature: PolarBleApi.PolarBleSdkFeature) {
                 Log.d(TAG, "Feature ready: $feature for $identifier")
                 if (feature == PolarBleApi.PolarBleSdkFeature.FEATURE_POLAR_ONLINE_STREAMING) {
+                    onlineStreamingReady = true
                     Log.d(TAG, "ONLINE_STREAMING ready — auto-starting stream")
                     startStreaming()
                 }
@@ -232,8 +235,17 @@ object PolarSenseManager {
         }
     }
 
-    /** Connect to the paired device. */
+    /** Connect to the paired device if not already connected or connecting. */
     fun connect(context: Context) {
+        val currentState = _connectionState.value
+        if (currentState == PolarConnectionState.CONNECTING ||
+            currentState == PolarConnectionState.CONNECTED ||
+            currentState == PolarConnectionState.STREAMING
+        ) {
+            Log.d(TAG, "connect() skipped — already in state $currentState")
+            return
+        }
+
         var deviceId = _pairedDeviceId.value
         if (deviceId == null) {
             deviceId = kotlinx.coroutines.runBlocking {
@@ -249,6 +261,7 @@ object PolarSenseManager {
         val polarApi = api ?: return
 
         try {
+            onlineStreamingReady = false
             polarApi.connectToDevice(deviceId)
             _connectionState.value = PolarConnectionState.CONNECTING
         } catch (e: Exception) {
@@ -256,9 +269,57 @@ object PolarSenseManager {
         }
     }
 
+    /**
+     * Ensures the paired Polar sensor is connected and actively streaming for a new session.
+     * Reuses an already-active stream (resetting session sample/tap counters) instead of
+     * re-issuing connectToDevice() on an already-connected BLE link.
+     */
+    fun ensureConnectedAndStreaming(context: Context) {
+        when (_connectionState.value) {
+            PolarConnectionState.STREAMING -> {
+                resetSessionCounters()
+                val streamsActive = accDisposable != null && accDisposable?.isDisposed == false &&
+                    gyroDisposable != null && gyroDisposable?.isDisposed == false
+                if (streamsActive) {
+                    Log.d(TAG, "Already streaming — reusing active Polar stream for new session")
+                } else {
+                    Log.w(TAG, "State was STREAMING but disposables inactive — restarting streams")
+                    startStreaming()
+                }
+            }
+            PolarConnectionState.CONNECTED -> {
+                resetSessionCounters()
+                if (onlineStreamingReady) {
+                    Log.d(TAG, "Already connected with ONLINE_STREAMING ready — starting streams")
+                    startStreaming()
+                } else {
+                    Log.d(TAG, "Already connected — awaiting FEATURE_POLAR_ONLINE_STREAMING callback")
+                }
+            }
+            PolarConnectionState.CONNECTING -> {
+                resetSessionCounters()
+                Log.d(TAG, "Connection already in flight — awaiting connection and streaming callbacks")
+            }
+            PolarConnectionState.DISCONNECTED, PolarConnectionState.SCANNING -> {
+                if (_connectionState.value == PolarConnectionState.SCANNING) {
+                    stopScan()
+                }
+                connect(context)
+            }
+        }
+    }
+
+    private fun resetSessionCounters() {
+        _sampleCount.value = 0
+        tapBuffer.clear()
+        _detectedTapSequences.value = emptyList()
+        lastTapDetectionMs = 0L
+    }
+
     /** Disconnect from the paired device. */
     fun disconnect() {
         stopStreaming()
+        onlineStreamingReady = false
         val deviceId = _pairedDeviceId.value ?: return
         try {
             api?.disconnectFromDevice(deviceId)
@@ -268,16 +329,21 @@ object PolarSenseManager {
         _connectionState.value = PolarConnectionState.DISCONNECTED
     }
 
-    /** Enable SDK Mode, then start ACC + GYRO streaming at 52Hz. */
+    /** Enable SDK Mode, then start ACC + GYRO streaming at 423Hz/52Hz. */
     fun startStreaming() {
         val deviceId = _pairedDeviceId.value ?: return
         val polarApi = api ?: return
 
+        // Avoid duplicate subscriptions if streams are already running
+        accDisposable?.dispose()
+        accDisposable = null
+        gyroDisposable?.dispose()
+        gyroDisposable = null
+        magDisposable?.dispose()
+        magDisposable = null
+
         // Reset state
-        _sampleCount.value = 0
-        tapBuffer.clear()
-        _detectedTapSequences.value = emptyList()
-        lastTapDetectionMs = 0L
+        resetSessionCounters()
 
         // Enable SDK Mode first (gives us exclusive sensor control)
         polarApi.enableSDKMode(deviceId)

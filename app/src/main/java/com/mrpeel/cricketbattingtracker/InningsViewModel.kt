@@ -119,6 +119,7 @@ class InningsViewModel(application: Application) : AndroidViewModel(application)
     fun deleteInnings(inningsId: Long) {
         viewModelScope.launch {
             dao.deleteTimelineForInningsSync(inningsId)
+            com.mrpeel.cricketbattingtracker.services.DataSyncListenerService.clearAwaitingRawSync(getApplication(), inningsId)
             selectInnings(null) // Reset selection
         }
     }
@@ -126,6 +127,7 @@ class InningsViewModel(application: Application) : AndroidViewModel(application)
     fun markInningsProcessed(inningsId: Long) {
         val prefs = getApplication<Application>().getSharedPreferences("pitch_analytix_prefs", android.content.Context.MODE_PRIVATE)
         prefs.edit().putBoolean("processed_innings_$inningsId", true).apply()
+        com.mrpeel.cricketbattingtracker.services.DataSyncListenerService.clearAwaitingRawSync(getApplication(), inningsId)
         // Force flow refresh
         _selectedInningsId.value = _selectedInningsId.value
     }

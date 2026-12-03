@@ -56,7 +56,7 @@ class PolarSenseService : Service() {
                 startForegroundWithNotification()
                 startBinaryWriting()
                 PolarSenseManager.initialize(this)
-                PolarSenseManager.connect(this)
+                PolarSenseManager.ensureConnectedAndStreaming(this)
             }
             ACTION_STOP -> {
                 val shouldDiscard = intent.getBooleanExtra("discard", false)
@@ -74,7 +74,7 @@ class PolarSenseService : Service() {
                 startForegroundWithNotification()
                 startBinaryWriting()
                 PolarSenseManager.initialize(this)
-                PolarSenseManager.connect(this)
+                PolarSenseManager.ensureConnectedAndStreaming(this)
             }
         }
         return START_STICKY
