@@ -285,14 +285,18 @@ object AudioImpactDecoder {
         }
         selectedIndices.sort()
         val audPksT = DoubleArray(selectedIndices.size) { k -> (selectedIndices[k] + 0.5) * 0.005 }
+        val audPksAmp = DoubleArray(selectedIndices.size) { k -> env[selectedIndices[k]].toDouble() }
         if (audPksT.size < 3) return null
 
         val shifts = mutableListOf<Double>()
+        val weights = mutableListOf<Double>()
         for (tc in polarContactTimes) {
             val pred = tc + initOffsetS
-            for (pt in audPksT) {
+            for (k in audPksT.indices) {
+                val pt = audPksT[k]
                 if (pt >= pred - searchRadiusS && pt <= pred + searchRadiusS) {
                     shifts.add(pt - tc)
+                    weights.add(audPksAmp[k])
                 }
             }
         }
@@ -304,15 +308,16 @@ object AudioImpactDecoder {
         val numBins = floor((maxShift - minShift) / binWidth).toInt()
         if (numBins < 2) return null
 
-        val hist = IntArray(numBins)
-        for (s in shifts) {
-            val b = ((s - minShift) / binWidth).toInt()
-            if (b in 0 until numBins) hist[b]++
+        // Amplitude-weighted histogram prevents locking onto low-amplitude bowling-machine launch thumps (~550ms pre-impact)
+        val hist = DoubleArray(numBins)
+        for (i in shifts.indices) {
+            val b = ((shifts[i] - minShift) / binWidth).toInt()
+            if (b in 0 until numBins) hist[b] += weights[i]
         }
-        val topBins = (0 until numBins).sortedByDescending { hist[it] }.take(6)
+        val topBins = (0 until numBins).sortedByDescending { hist[it] }.take(8)
 
         var bestResult: AlignmentResult? = null
-        var bestInl = -1
+        var bestAmpScore = -1.0
         var bestErr = Double.MAX_VALUE
 
         for (tb in topBins) {
@@ -358,20 +363,30 @@ object AudioImpactDecoder {
                 }
             }
 
-            val dists = DoubleArray(polarContactTimes.size) { i ->
+            val dists = DoubleArray(polarContactTimes.size)
+            var ampScore = 0.0
+            var inl = 0
+            for (i in polarContactTimes.indices) {
                 val p = a * polarContactTimes[i] + b
                 var minD = Double.MAX_VALUE
-                for (pt in audPksT) {
-                    val d = abs(pt - p)
-                    if (d < minD) minD = d
+                var bestIdx = -1
+                for (k in audPksT.indices) {
+                    val d = abs(audPksT[k] - p)
+                    if (d < minD) {
+                        minD = d
+                        bestIdx = k
+                    }
                 }
-                minD
+                dists[i] = minD
+                if (minD <= 0.025 && bestIdx >= 0) {
+                    inl++
+                    ampScore += audPksAmp[bestIdx]
+                }
             }
-            val inl = dists.count { it <= 0.025 }
             val sortedDists = dists.sortedArray()
             val medE = sortedDists[sortedDists.size / 2]
-            if (inl > bestInl || (inl == bestInl && medE < bestErr)) {
-                bestInl = inl
+            if (ampScore > bestAmpScore + 1e-6 || (abs(ampScore - bestAmpScore) <= 1e-6 && medE < bestErr)) {
+                bestAmpScore = ampScore
                 bestErr = medE
                 bestResult = AlignmentResult(
                     slope = a,

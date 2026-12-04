@@ -168,8 +168,14 @@ class LiveKinematicCoach(
         // Minimum time between evaluated shots (cooldown in ms)
         const val IMPACT_COOLDOWN_MS = 1800L
 
-        // Impact detection thresholds on the bat handle sensor
-        const val ACC_IMPACT_THRESHOLD_G = 10.0f      // Sharp acceleration spike (> 10g)
+        // Impact detection thresholds on the bat handle sensor:
+        // Centripetal downswing acceleration alone smoothly reaches 10-17g on fast Pulls/Drives across
+        // all bat weights (especially lighter 980g bats). Requiring BOTH magnitude >= 7.0g AND an
+        // instantaneous 3D vector shock jump >= 6.5g within 1-2 samples (~2.3-4.7ms) isolates true
+        // bat-ball contact while rejecting smooth centripetal acceleration and air-swing misses.
+        const val ACC_IMPACT_THRESHOLD_G = 7.0f       // Minimum total accel magnitude at contact (>= 7.0g)
+        const val ACC_SHOCK_DELTA_THRESHOLD_G = 6.5f  // Minimum 3D vector shock jump ||a(t) - a(t-k)|| over <= 25ms
+        const val ACC_SHOCK_LOOKBACK_MS = 25L         // Max time window for recent pre-shock reference samples
         const val MIN_SWING_GYRO_RAD_S = 5.5f         // Active swing angular rate threshold in pre-impact window
         const val DOWNSWING_WINDOW_MS = 220L          // Strictly evaluate downswing within 220ms before impact
         private const val DEG_TO_RAD = (PI / 180.0).toFloat()
@@ -199,10 +205,21 @@ class LiveKinematicCoach(
     private var bufferIndex = 0
     private var sampleCount = 0
 
+    // Compact 4-sample ring buffer of raw accelerometer vectors (in g) for 3D impact-shock detection
+    private val accBufSize = 4
+    private val accBufX = FloatArray(accBufSize)
+    private val accBufY = FloatArray(accBufSize)
+    private val accBufZ = FloatArray(accBufSize)
+    private val accBufMs = LongArray(accBufSize)
+    private var accBufIndex = 0
+    private var accSampleCount = 0
+
     /**
-     * Ingests a raw 3-axis accelerometer sample from the Polar bat handle sensor.
-     * Impact is only triggered if the recent [-220ms, 0ms] gyroscope window contains an active swing
-     * (>= 5.5 rad/s), preventing stationary stance taps from firing false coaching cues.
+     * Ingests a raw 3-axis accelerometer sample from the Polar bat handle sensor (in milli-g).
+     * Impact is triggered only on a genuine contact shock (magG >= 7.0g AND instantaneous 3D vector
+     * jump >= 6.5g relative to the preceding 1-2 samples within 25ms), preventing smooth high-speed
+     * centripetal downswing acceleration (10-17g) from firing prematurely across all bat weights.
+     * Also requires an active swing (>= 5.5 rad/s) inside [-220ms, 0ms] to ignore stationary taps.
      */
     fun processAccSample(
         phoneMs: Long,
@@ -211,10 +228,45 @@ class LiveKinematicCoach(
         y: Float,
         z: Float
     ) {
-        val magG = sqrt(x * x + y * y + z * z) / 1000.0f
+        val axG = x / 1000.0f
+        val ayG = y / 1000.0f
+        val azG = z / 1000.0f
+        val magG = sqrt(axG * axG + ayG * ayG + azG * azG)
         val now = if (phoneMs > 0L) phoneMs else System.currentTimeMillis()
 
-        if (magG >= ACC_IMPACT_THRESHOLD_G && (lastImpactTimeMs == 0L || now - lastImpactTimeMs > IMPACT_COOLDOWN_MS)) {
+        // Compute 3D vector shock jump against preceding 1-2 frames (2.3-4.7ms @ ~423-428Hz)
+        var maxShockDeltaG = 0.0f
+        var foundRecentRef = false
+        val lookback = min(accSampleCount, 2)
+        for (k in 1..lookback) {
+            val prevIdx = (accBufIndex - k + accBufSize * 2) % accBufSize
+            val dtMs = now - accBufMs[prevIdx]
+            if (dtMs in 0L..ACC_SHOCK_LOOKBACK_MS) {
+                foundRecentRef = true
+                val dx = axG - accBufX[prevIdx]
+                val dy = ayG - accBufY[prevIdx]
+                val dz = azG - accBufZ[prevIdx]
+                val deltaG = sqrt(dx * dx + dy * dy + dz * dz)
+                if (deltaG > maxShockDeltaG) maxShockDeltaG = deltaG
+            }
+        }
+        // Cold-start / single-sample impulse fallback: measure shock relative to 1g rest gravity
+        if (!foundRecentRef) {
+            maxShockDeltaG = sqrt(axG * axG + ayG * ayG + (azG - 1.0f) * (azG - 1.0f))
+        }
+
+        val curIdx = accBufIndex % accBufSize
+        accBufX[curIdx] = axG
+        accBufY[curIdx] = ayG
+        accBufZ[curIdx] = azG
+        accBufMs[curIdx] = now
+        accBufIndex++
+        accSampleCount++
+
+        if (magG >= ACC_IMPACT_THRESHOLD_G &&
+            maxShockDeltaG >= ACC_SHOCK_DELTA_THRESHOLD_G &&
+            (lastImpactTimeMs == 0L || now - lastImpactTimeMs > IMPACT_COOLDOWN_MS)
+        ) {
             val metrics = extractPreImpactMetrics(phoneMs)
             if (metrics != null && metrics.peakGyroRadS >= MIN_SWING_GYRO_RAD_S) {
                 lastImpactTimeMs = now

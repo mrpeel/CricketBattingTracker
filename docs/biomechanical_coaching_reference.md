@@ -27,7 +27,7 @@ Because the Wear OS watch logs 423 Hz sensor data locally during a session and o
 
 ### 1.1 Impact Gate & Pre-Impact Window Extraction (`[-220ms, 0ms]`)
 When the Polar Verity Sense streams accelerometer and gyroscope samples (`PolarSenseService.kt`), an impact evaluation is triggered only when:
-1. **Accelerometer Spike**: `magG >= 10.0g` (`ACC_IMPACT_THRESHOLD_G = 10.0f`)
+1. **3D Impact Shock Impulse (Centripetal-Safe)**: `magG >= 7.0g` (`ACC_IMPACT_THRESHOLD_G = 7.0f`) **AND** an instantaneous 3D acceleration vector jump `||a(t) - a(t-k)|| >= 6.5g` (`ACC_SHOCK_DELTA_THRESHOLD_G = 6.5f`) over the preceding 1–2 samples (`<= 25 ms`). *Because smooth centripetal downswing acceleration reaches `10–17g` across all bat weights on fast Pulls/Drives (with `||Δa||` only `0.9–2.2g`), requiring a 3D shock jump cuts premature triggers from `45.7%` to `3.2%` (`95.3% -> 1.6%` on Pulls) and air-swing miss false positives from `55.6%` to `9.5%`.*
 2. **Cooldown**: At least `1800 ms` since the previous evaluated impact (`IMPACT_COOLDOWN_MS = 1800L`)
 3. **Active Downswing Strictly Inside `[-220ms, 0ms]`**: The gyroscope ring buffer within the `220 ms` window immediately preceding the impact must have `peakGyroRadS >= 5.5 rad/s` (`MIN_SWING_GYRO_RAD_S = 5.5f`). *Practice swings or waggles older than 220 ms are ignored, preventing stationary stance taps from triggering false cues.*
 

@@ -433,14 +433,18 @@ def process_phrases_with_lexicon(phrases):
             shot_num = None
 
         # 5. Quality Rating Extraction
+        # Strip ASR mistranscription "forward edge" (= "forward defense") before checking edge quality
+        q_text = text_lower.replace("forward edge", "")
         quality = "good"
-        if any(q in text_lower for q in ["excellent", "perfect", "nailed", "smoked"]):
+        if any(q in q_text for q in ["excellent", "perfect", "nailed", "smoked"]):
             quality = "excellent"
-        elif any(q in text_lower for q in ["poor", "bad", "edge", "edged", "terrible", "pour", "four"]):
+        elif any(q in q_text for q in ["edge", "edged", "nicked", "snick", "edges"]):
+            quality = "edge"
+        elif any(q in q_text for q in ["poor", "bad", "terrible", "pour", "four"]):
             quality = "poor"
-        elif any(q in text_lower for q in ["miss", "missed", "beaten", "smith"]):
+        elif any(q in q_text for q in ["miss", "missed", "beaten", "smith"]):
             quality = "miss"
-        elif any(q in text_lower for q in ["okay", "ok", "decent", "average"]):
+        elif any(q in q_text for q in ["okay", "ok", "decent", "average"]):
             quality = "okay"
 
         formatted_shots.append({

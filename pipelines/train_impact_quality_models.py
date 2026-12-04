@@ -26,10 +26,7 @@ from sklearn.metrics import roc_auc_score, average_precision_score
 
 import sys
 sys.path.append("/Users/neilkloot/Code/CricketBattingTracker/pipelines")
-sys.path.append("/Users/neilkloot/.gemini/antigravity/brain/766dfdb4-468c-4bff-be59-4abcdec7eef1/scratch")
 from build_unified_dataset import load_watch_imu_bin
-from explore_acoustics_quality import get_sys_start_ms, align_polar_piecewise, align_audio_to_contacts
-from deep_dive_acoustics import matched_concordance
 from impact_quality_model import (
     MODEL_DIR,
     MULTIMODAL_ONNX_PATH,
@@ -42,14 +39,36 @@ from impact_quality_model import (
     ALL_SNORM_COLS,
     MULTI_TAB_COLS,
     MEL_FB_24,
+    align_polar_piecewise_to_watch,
+    resolve_session_start_ms,
+    parse_audio_start_ms,
+    blind_align_audio_to_polar,
     extract_polar_patch_and_scalars,
     compute_log_mel_and_audio_scalars,
     decode_audio_16k,
 )
 
 SESSIONS_DIR = "/Users/neilkloot/Code/Batting Sensor Stats/live_watch_sessions"
-CACHE_PATH = "/Users/neilkloot/.gemini/antigravity/brain/766dfdb4-468c-4bff-be59-4abcdec7eef1/scratch/train_impact_exact_cache.npz"
-META_CACHE_PATH = "/Users/neilkloot/.gemini/antigravity/brain/766dfdb4-468c-4bff-be59-4abcdec7eef1/scratch/train_impact_exact_meta.parquet"
+CACHE_PATH = "/Users/neilkloot/Code/CricketBattingTracker/scratch/train_impact_exact_cache.npz"
+META_CACHE_PATH = "/Users/neilkloot/Code/CricketBattingTracker/scratch/train_impact_exact_meta.parquet"
+
+
+def matched_concordance(meta_df, scores, pos_label, neg_labels):
+    """Within-(session_id, bat_name) pairwise concordance comparing pos_label vs neg_labels."""
+    if isinstance(neg_labels, str):
+        neg_labels = (neg_labels,)
+    wins, total = 0.0, 0
+    df = meta_df.copy()
+    df["_sc"] = scores
+    for _, grp in df.groupby(["session_id", "bat_name"]):
+        pos_vals = grp[grp["quality"] == pos_label]["_sc"].to_numpy()
+        neg_vals = grp[grp["quality"].isin(neg_labels)]["_sc"].to_numpy()
+        if len(pos_vals) == 0 or len(neg_vals) == 0:
+            continue
+        diffs = pos_vals[:, None] - neg_vals[None, :]
+        wins += float(np.sum(diffs > 0) + 0.5 * np.sum(diffs == 0))
+        total += int(diffs.size)
+    return (wins / total if total > 0 else float("nan")), total
 
 
 def build_exact_dataset(force_rebuild=False):
@@ -95,7 +114,8 @@ def build_exact_dataset(force_rebuild=False):
         w_t_acc = np.array([(x[0] - w0) / 1e9 for x in w_acc])
         w_m_acc = np.linalg.norm(np.array([[x[1], x[2], x[3]] for x in w_acc]), axis=1)
 
-        pol = align_polar_piecewise(sdir, w_t_acc, w_m_acc)
+        sys_ms = resolve_session_start_ms(sdir)
+        pol = align_polar_piecewise_to_watch(sdir, w_t_acc, w_m_acc, sys_start_ms=sys_ms)
         if pol is None:
             continue
         pt_a, p_acc, pt_g, p_gyro = pol
@@ -127,18 +147,16 @@ def build_exact_dataset(force_rebuild=False):
         if np.sum(hit_mask) < 5:
             continue
 
-        res = align_audio_to_contacts(
-            y_aud, SAMPLE_RATE, contact_times[hit_mask],
-            swings["audio_time_seconds"].to_numpy()[hit_mask],
-            slope0, intercept0,
-        )
-        if res is None or res[0] is None:
+        aud_start_ms = parse_audio_start_ms(audios[0])
+        init_off_s = (sys_ms - aud_start_ms) / 1000.0 if (sys_ms and aud_start_ms) else float(-intercept0 / max(slope0, 1e-6))
+        al_res = blind_align_audio_to_polar(y_aud, contact_times[hit_mask], init_off_s)
+        if al_res is None:
             continue
-        a, b, dists = res[0]
-        med_err_ms = float(np.median(dists) * 1000.0)
-        in30_pct = float(np.mean(dists <= 0.030) * 100.0)
-        if med_err_ms > 20.0 or in30_pct < 60.0:
-            print(f"Skipping poorly aligned audio session {sid} (med={med_err_ms:.1f}ms, in30={in30_pct:.1f}%)")
+        a, b, inl, inl_ratio, med_e = al_res
+        med_err_ms = float(med_e * 1000.0)
+        in30_pct = float(inl_ratio * 100.0)
+        if med_err_ms > 25.0 or in30_pct < 50.0:
+            print(f"Skipping poorly aligned audio session {sid} (med={med_err_ms:.1f}ms, in25={in30_pct:.1f}%)")
             continue
 
         sess_rows = []

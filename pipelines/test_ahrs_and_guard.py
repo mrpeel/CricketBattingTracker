@@ -225,6 +225,25 @@ class TestImpactQualityModel(unittest.TestCase):
         self.assertTrue(np.isfinite(mel).all())
         self.assertGreater(aud_scalars["aud_snr_db"], 5.0)
 
+    def test_blind_alignment_prefers_bat_crack_over_bowling_machine_decoy(self):
+        from impact_quality_model import blind_align_audio_to_polar, SAMPLE_RATE
+
+        # 60s synthetic audio: 6 bowling-machine thumps (amp=0.10) at -0.58s before contact,
+        # and 5 strong bat-ball cracks (amp=0.65) at true offset +0.15s (1 miss has no crack).
+        y = np.full(60 * SAMPLE_RATE, 0.002, dtype=np.float32)
+        contact_times = np.array([5.0, 12.0, 19.5, 28.0, 36.5, 45.0], dtype=np.float64)
+        for idx, tc in enumerate(contact_times):
+            i_launch = int(round((tc + 0.15 - 0.58) * SAMPLE_RATE))
+            y[i_launch : i_launch + 40] = 0.10
+            if idx != 2:
+                i_crack = int(round((tc + 0.15) * SAMPLE_RATE))
+                y[i_crack : i_crack + 80] = 0.65
+        res = blind_align_audio_to_polar(y, contact_times, init_offset_s=0.0)
+        self.assertIsNotNone(res)
+        a, b, inl, inl_ratio, med_e = res
+        self.assertAlmostEqual(b, 0.15, delta=0.03)
+        self.assertEqual(inl, 5)
+
 
 if __name__ == "__main__":
     unittest.main()

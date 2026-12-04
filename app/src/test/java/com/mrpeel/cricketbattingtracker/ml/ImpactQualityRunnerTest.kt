@@ -118,6 +118,30 @@ class ImpactQualityRunnerTest {
     }
 
     @Test
+    fun testBlindAlignmentPrefersBatCrackOverBowlingMachineLaunchDecoy() {
+        // Simulates a bowling machine producing a 100%-consistent low-amplitude thump (0.10)
+        // at -580ms before every shot, while 5 of 6 shots produce a strong bat-ball crack (0.65)
+        // at tAud = tc + 0.15s (and 1 shot is a quiet miss with no crack).
+        val env = FloatArray(12_000) { 0.002f }
+        val contactTimes = doubleArrayOf(5.0, 12.0, 19.5, 28.0, 36.5, 45.0)
+        for ((idx, tc) in contactTimes.withIndex()) {
+            val tLaunch = tc + 0.15 - 0.58
+            val launchBin = kotlin.math.round(tLaunch / 0.005).toInt()
+            env[launchBin] = 0.10f
+            if (idx != 2) { // 5 cracks vs 6 machine thumps — unweighted count would pick machine!
+                val tCrack = tc + 0.15
+                val crackBin = kotlin.math.round(tCrack / 0.005).toInt()
+                env[crackBin] = 0.65f
+                env[crackBin + 1] = 0.30f
+            }
+        }
+        val al = AudioImpactDecoder.blindAlignEnvelopeToPolar(env, contactTimes, initOffsetS = 0.0)
+        assertNotNull(al)
+        assertEquals(0.15, al!!.intercept, 0.03)
+        assertEquals(5, al.nInliers)
+    }
+
+    @Test
     fun testMapProbsToQualityTiers() {
         val edge = ImpactQualityRunner.mapProbsToQuality(pClean = 0.30f, pMiddled = 0.15f, pEdge = 0.72f)
         assertEquals("edge", edge.first)

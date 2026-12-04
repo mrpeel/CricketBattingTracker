@@ -76,45 +76,48 @@ def load_session_streams(session_id):
     if p_acc is None or p_gyro is None:
         return None
 
-    # Compute Tier 3 Impact-Peak linear regression alignment
-    p_acc_mags = np.linalg.norm(p_acc, axis=1)
-    align = find_impact_peaks_alignment(w_gyro_rel_s * 1000.0, w_gyro_mags, p_phone_a, p_acc_mags, sys_start)
-    if align is None or align.get('r_squared', 0) < 0.99:
-        align_json = os.path.join(DATASET_DIR, f"{session_id}_sensor_alignment.json")
-        if os.path.exists(align_json):
-            import json
-            with open(align_json) as f:
-                rec = json.load(f)
-                align = rec.get("alignment")
+    # Drift-free piecewise Polar-to-Watch alignment using authoritative session_config start_time_ms
+    from impact_quality_model import align_polar_piecewise_to_watch, resolve_session_start_ms
+    auth_start_ms = resolve_session_start_ms(sdir) or sys_start
+    pol_aligned = align_polar_piecewise_to_watch(sdir, w_t_acc_s, w_acc_mags, sys_start_ms=auth_start_ms)
+    if pol_aligned is not None:
+        p_t_acc_s, p_acc, p_t_gyr_s, p_gyro = pol_aligned
+    else:
+        # Fallback to legacy Tier 3 Impact-Peak linear alignment if piecewise match has < 3 peaks
+        p_acc_mags = np.linalg.norm(p_acc, axis=1)
+        align = find_impact_peaks_alignment(w_gyro_rel_s * 1000.0, w_gyro_mags, p_phone_a, p_acc_mags, sys_start)
+        if align is None or align.get('r_squared', 0) < 0.99:
+            align_json = os.path.join(DATASET_DIR, f"{session_id}_sensor_alignment.json")
+            if os.path.exists(align_json):
+                import json
+                with open(align_json) as f:
+                    rec = json.load(f)
+                    align = rec.get("alignment")
 
-    if align is None:
-        return None
+        if align is None:
+            return None
 
-    p_start_rel_s = ((p_phone_a[0] - sys_start - align['offsetMs']) / (1.0 + align['driftRate'])) / 1000.0
-    p_end_rel_s = ((p_phone_a[-1] - sys_start - align['offsetMs']) / (1.0 + align['driftRate'])) / 1000.0
-    duration_ns_a = p_sns_a[-1] - p_sns_a[0]
-    p_t_acc_s = p_start_rel_s + (p_sns_a - p_sns_a[0]) / duration_ns_a * (p_end_rel_s - p_start_rel_s)
+        p_start_rel_s = ((p_phone_a[0] - sys_start - align['offsetMs']) / (1.0 + align['driftRate'])) / 1000.0
+        p_end_rel_s = ((p_phone_a[-1] - sys_start - align['offsetMs']) / (1.0 + align['driftRate'])) / 1000.0
+        duration_ns_a = p_sns_a[-1] - p_sns_a[0]
+        p_t_acc_s = p_start_rel_s + (p_sns_a - p_sns_a[0]) / duration_ns_a * (p_end_rel_s - p_start_rel_s)
+        p_t_gyr_s = p_start_rel_s + (p_sns_g - p_sns_a[0]) / duration_ns_a * (p_end_rel_s - p_start_rel_s)
 
-    # Polar ACC and GYRO share the same hardware sensor_ns crystal clock; map GYRO onto ACC's scale
-    # so slight start/stop differences between streams do not skew gyro relative to accel impacts.
-    p_t_gyr_s = p_start_rel_s + (p_sns_g - p_sns_a[0]) / duration_ns_a * (p_end_rel_s - p_start_rel_s)
-
-    # Calibrate constant BLE packet batching latency offset using sensor-only impact peaks
-    from scipy.signal import find_peaks
-    w_pks, _ = find_peaks(w_gyro_mags, height=8.0, distance=400)
-    dts = []
-    for wp in w_pks:
-        tw = w_gyro_rel_s[wp]
-        m = (p_t_acc_s >= tw - 1.5) & (p_t_acc_s <= tw + 1.5)
-        if np.any(m):
-            sub_t = p_t_acc_s[m]
-            sub_a = p_acc_mags[m]
-            if sub_a.max() > 30.0:
-                dts.append(sub_t[np.argmax(sub_a)] - tw)
-    if len(dts) >= 3:
-        med_dt = float(np.median(dts))
-        p_t_acc_s = p_t_acc_s - med_dt
-        p_t_gyr_s = p_t_gyr_s - med_dt
+        from scipy.signal import find_peaks
+        w_pks, _ = find_peaks(w_gyro_mags, height=8.0, distance=400)
+        dts = []
+        for wp in w_pks:
+            tw = w_gyro_rel_s[wp]
+            m = (p_t_acc_s >= tw - 1.5) & (p_t_acc_s <= tw + 1.5)
+            if np.any(m):
+                sub_t = p_t_acc_s[m]
+                sub_a = p_acc_mags[m]
+                if sub_a.max() > 30.0:
+                    dts.append(sub_t[np.argmax(sub_a)] - tw)
+        if len(dts) >= 3:
+            med_dt = float(np.median(dts))
+            p_t_acc_s = p_t_acc_s - med_dt
+            p_t_gyr_s = p_t_gyr_s - med_dt
 
     gt_csv = os.path.join(sdir, "ground_truth_aligned.csv")
     df_gt = pd.read_csv(gt_csv) if os.path.exists(gt_csv) else None

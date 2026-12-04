@@ -274,26 +274,30 @@ def blind_align_audio_to_polar(y, polar_contact_times, init_offset_s, search_r=2
         prominence=max(0.02, 2.5 * med_env),
     )
     aud_pks_t = env_t[pk_idx]
+    aud_pks_amp = env[pk_idx].astype(np.float64)
     if len(aud_pks_t) < 3:
         return None
 
     shifts = []
+    weights = []
     for tc in polar_contact_times:
         pred = tc + init_offset_s
         m = (aud_pks_t >= pred - search_r) & (aud_pks_t <= pred + search_r)
-        for pt in aud_pks_t[m]:
+        for pt, amp in zip(aud_pks_t[m], aud_pks_amp[m]):
             shifts.append(pt - tc)
+            weights.append(float(amp))
     if not shifts:
         return None
 
     bins = np.arange(min(shifts) - 0.05, max(shifts) + 0.06, 0.025)
     if len(bins) < 3:
         return None
-    hist, edges = np.histogram(shifts, bins=bins)
-    top_bins = np.argsort(hist)[::-1][:6]
+    # Amplitude-weighted histogram prevents locking onto low-amplitude bowling-machine launch thumps (~550ms pre-impact)
+    hist, edges = np.histogram(shifts, bins=bins, weights=weights)
+    top_bins = np.argsort(hist)[::-1][:8]
 
     best_model = None
-    best_inl = -1
+    best_amp_score = -1.0
     best_err = 1e9
     for tb in top_bins:
         a = 1.0
@@ -311,11 +315,20 @@ def blind_align_audio_to_polar(y, polar_contact_times, init_offset_s, search_r=2
                 a_new, b_new = np.polyfit(xs, ys, 1)
                 if abs(a_new - 1.0) < 0.02:
                     a, b = float(a_new), float(b_new)
-        dists = np.array([np.min(np.abs(aud_pks_t - (a * tc + b))) for tc in polar_contact_times])
-        inl = int(np.sum(dists <= 0.025))
+        dists = np.empty(len(polar_contact_times), dtype=np.float64)
+        amp_score = 0.0
+        inl = 0
+        for idx_c, tc in enumerate(polar_contact_times):
+            d = np.abs(aud_pks_t - (a * tc + b))
+            j = int(np.argmin(d))
+            dj = float(d[j])
+            dists[idx_c] = dj
+            if dj <= 0.025:
+                inl += 1
+                amp_score += float(aud_pks_amp[j])
         med_e = float(np.median(dists))
-        if inl > best_inl or (inl == best_inl and med_e < best_err):
-            best_inl = inl
+        if amp_score > best_amp_score + 1e-6 or (abs(amp_score - best_amp_score) <= 1e-6 and med_e < best_err):
+            best_amp_score = amp_score
             best_err = med_e
             best_model = (a, b, inl, float(inl) / len(polar_contact_times), med_e)
     return best_model
@@ -563,16 +576,23 @@ def align_polar_piecewise_to_watch(session_dir, w_t_acc, w_m_acc, sys_start_ms=N
     if len(wp) < 3 or len(pp) < 3:
         return None
 
-    dts_all = []
+    # Histogram mode search over ±15s handles multi-second watch-vs-phone start offsets (e.g. +4.8s on Nov 21)
+    shifts_all = []
     for i in wp:
         tw = w_t_acc[i]
-        m = (pt_a[pp] >= tw - 1.8) & (pt_a[pp] <= tw + 1.8)
+        m = (pt_a[pp] >= tw - 15.0) & (pt_a[pp] <= tw + 15.0)
         if np.any(m):
-            cands = pt_a[pp][m]
-            dts_all.append(cands[np.argmin(np.abs(cands - tw))] - tw)
-    if len(dts_all) < 3:
+            for tp in pt_a[pp][m]:
+                shifts_all.append(tp - tw)
+    if len(shifts_all) < 3:
         return None
-    global_dt = float(np.median(dts_all))
+    hist_dt, edges_dt = np.histogram(shifts_all, bins=np.arange(-15.0, 15.11, 0.10))
+    best_bin = int(np.argmax(hist_dt))
+    if hist_dt[best_bin] < 3:
+        return None
+    rough_dt = 0.5 * (edges_dt[best_bin] + edges_dt[best_bin + 1])
+    inliers_dt = [s for s in shifts_all if abs(s - rough_dt) <= 0.35]
+    global_dt = float(np.median(inliers_dt)) if len(inliers_dt) >= 3 else float(rough_dt)
 
     pt_a_corr = pt_a.copy()
     pt_g_corr = pt_g.copy()

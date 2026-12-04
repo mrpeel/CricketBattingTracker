@@ -25,9 +25,27 @@ class TestDeepgramPhraseSplitting(unittest.TestCase):
         real_shots = [s for s in shots if s["shot_type"] != "Facing up"]
         self.assertEqual(len(real_shots), 2)
         self.assertEqual(real_shots[0]["shot_type"], "Cut shot")
+        self.assertEqual(real_shots[0]["quality"], "edge")
         self.assertAlmostEqual(real_shots[0]["timestamp_seconds"], 233.98, places=2)
         self.assertEqual(real_shots[1]["shot_type"], "Cut shot")
+        self.assertEqual(real_shots[1]["quality"], "good")
         self.assertAlmostEqual(real_shots[1]["timestamp_seconds"], 237.12, places=2)
+
+    def test_edge_quality_preserved_without_triggering_on_forward_edge_asr(self):
+        phrases = [
+            {"start": 10.0, "end": 11.0, "text": "pull shot edge"},
+            {"start": 20.0, "end": 21.0, "text": "cover drive poor"},
+            {"start": 30.0, "end": 31.0, "text": "forward edge good"},
+            {"start": 40.0, "end": 41.0, "text": "forward edge edge"},
+        ]
+        shots, _, _, _, _ = tdg.process_phrases_with_lexicon(phrases)
+        self.assertEqual(len(shots), 4)
+        self.assertEqual(shots[0]["quality"], "edge")
+        self.assertEqual(shots[1]["quality"], "poor")
+        self.assertEqual(shots[2]["shot_type"], "Forward defense")
+        self.assertEqual(shots[2]["quality"], "good")
+        self.assertEqual(shots[3]["shot_type"], "Forward defense")
+        self.assertEqual(shots[3]["quality"], "edge")
 
     def test_splits_stuttered_facing_up_with_noise_prefix(self):
         words = _mk_words([

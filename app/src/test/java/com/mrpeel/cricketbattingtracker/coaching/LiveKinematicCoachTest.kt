@@ -227,6 +227,58 @@ class LiveKinematicCoachTest {
         assertEquals(0, fakeFeedback.earconCount)
     }
 
+    @Test
+    fun testSmoothHighSpeedCentripetalDownswingDoesNotPrematurelyTriggerBeforeImpact() {
+        val fakeFeedback = FakeCoachingFeedback(coachingMode = CoachingMode.STAGE_1_CALIBRATION)
+        val coach = LiveKinematicCoach(fakeFeedback, syncExecutionForTesting = true)
+
+        var t = 1000L
+        // Simulate a fast Pull shot across ~80ms (34 samples @ ~2.35ms):
+        // Gyro ramps smoothly from 10 rad/s (573 deg/s) -> 32 rad/s (1833 deg/s, ~108 km/h).
+        // Centripetal accel smoothly ramps from 2g -> 15g (~0.4g/sample), exceeding legacy 10g early.
+        for (i in 0 until 34) {
+            val frac = i / 33.0f
+            val gyroDeg = 573f + frac * (1833f - 573f)
+            val accMg = 2000f + frac * (15000f - 2000f)
+            coach.processGyroSample(phoneMs = t, x = gyroDeg, y = 40f, z = 20f)
+            coach.processAccSample(phoneMs = t, x = accMg, y = 1000f, z = 500f)
+            t += 2
+        }
+
+        // Smooth centripetal acceleration up to 15g must NOT fire prematurely!
+        assertEquals(0, fakeFeedback.earconCount)
+
+        // Now deliver the actual bat-ball impact shock (+12g instantaneous vector jump in 1 sample)
+        coach.processGyroSample(phoneMs = t, x = 1833f, y = 40f, z = 20f)
+        coach.processAccSample(phoneMs = t, x = 3000f, y = -8000f, z = 9000f)
+
+        assertEquals(1, fakeFeedback.earconCount)
+        assertEquals(LiveShotFault.CLEAN_STROKE, fakeFeedback.lastPlayedEarcon)
+        // Reported speed must capture the true peak (~108 km/h), not premature mid-downswing (~70 km/h)
+        val spokenSpeed = fakeFeedback.lastSpokenCue?.toIntOrNull() ?: 0
+        assertTrue("Expected full peak speed > 100 km/h, got $spokenSpeed", spokenSpeed >= 100)
+    }
+
+    @Test
+    fun testFastAirSwingMissWithoutImpactShockDoesNotTrigger() {
+        val fakeFeedback = FakeCoachingFeedback(coachingMode = CoachingMode.STAGE_1_CALIBRATION)
+        val coach = LiveKinematicCoach(fakeFeedback, syncExecutionForTesting = true)
+
+        var t = 2000L
+        // Fast swing & miss: accel smoothly rises to 14g and smoothly falls back to 2g without shock
+        for (i in 0 until 40) {
+            val phase = if (i < 20) i / 19.0f else (39 - i) / 19.0f
+            val gyroDeg = 400f + phase * 1300f
+            val accMg = 2000f + phase * 12000f
+            coach.processGyroSample(phoneMs = t, x = gyroDeg, y = 50f, z = 30f)
+            coach.processAccSample(phoneMs = t, x = accMg, y = 1000f, z = 500f)
+            t += 2
+        }
+
+        assertEquals(0, fakeFeedback.earconCount)
+        assertNull(fakeFeedback.lastSpokenCue)
+    }
+
     // ─── Three-Stage Audio Modes Unit Tests ────────────────────────────────────
 
     private fun feedDeceleratingSwingAndImpact(coach: LiveKinematicCoach, startTimeMs: Long): Long {
